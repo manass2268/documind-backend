@@ -50,7 +50,6 @@ class User(Base):
     id = Column(Integer, primary_key=True, index=True)
 
     # Locked to a specific college for admin / trainer / learner.
-
     college_id = Column(
         Integer,
         ForeignKey("colleges.college_id", ondelete="RESTRICT"),
@@ -74,8 +73,18 @@ class User(Base):
         back_populates="admin_user",
         foreign_keys="CollegeAdmin.admin_user_id",
     )
-    student_profile = relationship("Student", back_populates="user", uselist=False)
-    trainer_profile = relationship("Trainer", back_populates="user", uselist=False)
+    student_profile = relationship(
+        "Student",
+        back_populates="user",
+        uselist=False,
+        foreign_keys="Student.user_id",
+    )
+    trainer_profile = relationship(
+        "Trainer",
+        back_populates="user",
+        uselist=False,
+        foreign_keys="Trainer.user_id",
+    )
 
 
 # ==================================================
@@ -485,3 +494,78 @@ class TeachingAssignment(Base):
     trainer = relationship("Trainer", back_populates="teaching_assignments")
     section = relationship("Section", back_populates="teaching_assignments")
     subject = relationship("Subject", back_populates="teaching_assignments")
+
+
+# ==================================================
+# 11. SUPER ADMIN CREDENTIALS & MFA (Separate from normal users)
+# ==================================================
+class SuperAdminSecurity(Base):
+    __tablename__ = "super_admin_security"
+
+    user_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    password_hash = Column(String(255), nullable=False)  # Argon2id hash
+    totp_secret = Column(String(64), nullable=False)
+    mfa_enabled = Column(Boolean, nullable=False, default=True)
+    failed_attempts = Column(Integer, nullable=False, default=0)
+    locked_until = Column(DateTime(timezone=True), nullable=True)
+    last_login_at = Column(DateTime(timezone=True), nullable=True)
+    last_login_ip = Column(String(64), nullable=True)
+    updated_at = Column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    user = relationship("User")
+
+
+# ==================================================
+# 12. SUPER ADMIN SESSIONS (HTTP-only Cookie + CSRF + Revocation)
+# ==================================================
+class SuperAdminSession(Base):
+    __tablename__ = "super_admin_sessions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    session_token_hash = Column(String(128), unique=True, index=True, nullable=False)
+    csrf_token = Column(String(128), nullable=False)
+    user_id = Column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    ip_address = Column(String(64), nullable=True)
+    user_agent = Column(String(300), nullable=True)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    user = relationship("User")
+
+
+# ==================================================
+# 13. AUDIT & SECURITY LOGS (Immutable trace for privileged actions)
+# ==================================================
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    actor_user_id = Column(
+        Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    actor_email = Column(String(255), nullable=True)
+    actor_role = Column(String(30), nullable=True)
+    college_id = Column(
+        Integer, ForeignKey("colleges.college_id", ondelete="SET NULL"), nullable=True
+    )
+    action = Column(String(120), index=True, nullable=False)
+    resource_type = Column(String(80), nullable=False)
+    resource_id = Column(String(80), nullable=True)
+    status = Column(
+        String(30), nullable=False, default="success"
+    )  # success | denied | failed
+    ip_address = Column(String(64), nullable=True)
+    details = Column(String(1000), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
