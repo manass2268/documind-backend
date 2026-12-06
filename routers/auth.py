@@ -1,7 +1,11 @@
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
-from pydantic import BaseModel
-from sqlalchemy.orm import Session
+from datetime import datetime, timedelta, timezone
+import inspect
 import random
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, EmailStr
+from sqlalchemy.orm import Session
 
 from core.database import get_db
 from core import models
@@ -9,49 +13,122 @@ from services.email_service import send_real_otp_email
 
 router = APIRouter(tags=["Authentication"])
 
-# Global dictionary ko yahan define kar rahe hain
-generated_otps = {}
+
+generated_otps: dict[str, dict] = {}
+OTP_EXPIRY_MINUTES = 10
 
 
 class AuthSyncRequest(BaseModel):
     firebase_uid: str
-    email: str
+    email: EmailStr
     name: str
     role: str = "learner"
+    college_id: Optional[int] = None
+    college_code: Optional[str] = None
 
 
 class EmailRequest(BaseModel):
-    email: str
+    email: EmailStr
 
 
 class VerifyRequest(BaseModel):
-    email: str
+    email: EmailStr
     otp: str
+
+
+def _resolve_college_id(
+    db: Session,
+    college_id: Optional[int],
+    college_code: Optional[str],
+) -> Optional[int]:
+    if college_id is not None:
+        college = (
+            db.query(models.College)
+            .filter(
+                models.College.college_id == college_id,
+                models.College.is_active == True,
+            )
+            .first()
+        )
+        if not college:
+            raise HTTPException(
+                status_code=404, detail="Invalid or inactive college_id."
+            )
+        return college.college_id
+
+    if college_code:
+        college = (
+            db.query(models.College)
+            .filter(
+                models.College.college_code == college_code.strip(),
+                models.College.is_active == True,
+            )
+            .first()
+        )
+        if not college:
+            raise HTTPException(
+                status_code=404, detail="Invalid or inactive college_code."
+            )
+        return college.college_id
+
+    return None
 
 
 @router.post("/sync")
 def sync_user_with_postgres(req: AuthSyncRequest, db: Session = Depends(get_db)):
-    user = db.query(models.User).filter(models.User.email == req.email).first()
-    # (Baaki sync logic same rahega...)
+    normalized_email = req.email.strip().lower()
+    user = db.query(models.User).filter(models.User.email == normalized_email).first()
+
     if not user:
-        new_user = models.User(
+
+        safe_role = req.role if req.role in {"learner", "trainer"} else "learner"
+        resolved_college_id = _resolve_college_id(db, req.college_id, req.college_code)
+
+        user = models.User(
             firebase_uid=req.firebase_uid,
-            email=req.email,
-            name=req.name,
-            role=req.role,
+            email=normalized_email,
+            name=req.name.strip(),
+            role=safe_role,
+            college_id=resolved_college_id,
         )
-        db.add(new_user)
+        db.add(user)
         db.commit()
-        db.refresh(new_user)
-        user = new_user
+        db.refresh(user)
     else:
-        if not user.firebase_uid:
+        updated = False
+        if not user.firebase_uid and req.firebase_uid:
             user.firebase_uid = req.firebase_uid
+            updated = True
+
+        if (
+            user.role != "super_admin"
+            and user.college_id is None
+            and (req.college_id is not None or req.college_code)
+        ):
+            user.college_id = _resolve_college_id(db, req.college_id, req.college_code)
+            updated = True
+
+        if updated:
             db.commit()
             db.refresh(user)
 
     if not user.is_active:
         raise HTTPException(status_code=403, detail="Account is deactivated.")
+
+    if user.role == "admin":
+        admin_link = (
+            db.query(models.CollegeAdmin)
+            .filter(
+                models.CollegeAdmin.admin_user_id == user.id,
+                models.CollegeAdmin.is_active == True,
+            )
+            .first()
+        )
+        if not admin_link or user.college_id != admin_link.college_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Admin account is not assigned to an active college.",
+            )
 
     return {
         "status": "success",
@@ -62,36 +139,61 @@ def sync_user_with_postgres(req: AuthSyncRequest, db: Session = Depends(get_db))
             "name": user.name,
             "email": user.email,
             "role": user.role,
+            "college_id": user.college_id,
+            "college_name": user.college.college_name if user.college else None,
         },
     }
 
 
 @router.post("/send-otp")
-async def send_otp_endpoint(req: EmailRequest, background_tasks: BackgroundTasks):
-    otp_code = str(random.randint(100000, 999999))
-    generated_otps[req.email] = otp_code
-    print(f"OTP generated for {req.email}: {otp_code}")
-    # Print lagaya hai taaki tumhe dikhe ki memory me save hua ya nahi
-    print(f"Current Memory State (After Send): {generated_otps}")
+async def send_otp_endpoint(req: EmailRequest):
+    normalized_email = req.email.strip().lower()
+    otp_code = f"{random.randint(100000, 999999)}"
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=OTP_EXPIRY_MINUTES)
 
-    background_tasks.add_task(send_real_otp_email, req.email, otp_code)
-    return {"status": "success", "message": "OTP sent successfully in the background!"}
+    try:
+        result = send_real_otp_email(normalized_email, otp_code)
+        if inspect.isawaitable(result):
+            await result
+    except Exception as exc:
+        print(f"OTP email send failed for {normalized_email}: {exc}")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to send OTP email: {str(exc)}",
+        )
+
+    generated_otps[normalized_email] = {
+        "otp": otp_code,
+        "expires_at": expires_at,
+    }
+    print(f"OTP sent to {normalized_email} (expires {expires_at.isoformat()})")
+
+    return {
+        "status": "success",
+        "message": "OTP sent successfully to your email!",
+    }
 
 
 @router.post("/verify-otp")
 async def verify_otp_endpoint(req: VerifyRequest):
-    # Print lagaya hai taaki verify karte time pata chale memory me kya hai
-    print(f"Current Memory State (During Verify): {generated_otps}")
+    normalized_email = req.email.strip().lower()
+    record = generated_otps.get(normalized_email)
 
-    if req.email not in generated_otps:
+    if not record:
         raise HTTPException(
             status_code=400,
             detail="No OTP found for this email. Please request a new one.",
         )
 
-    stored_otp = generated_otps[req.email]
-    if req.otp == stored_otp:
-        del generated_otps[req.email]
+    if datetime.now(timezone.utc) > record["expires_at"]:
+        del generated_otps[normalized_email]
+        raise HTTPException(
+            status_code=400,
+            detail="OTP has expired. Please request a new one.",
+        )
+
+    if req.otp.strip() == record["otp"]:
+        del generated_otps[normalized_email]
         return {"status": "success", "message": "OTP Verified Successfully!"}
-    else:
-        raise HTTPException(status_code=400, detail="Invalid Verification Code.")
+
+    raise HTTPException(status_code=400, detail="Invalid Verification Code.")
