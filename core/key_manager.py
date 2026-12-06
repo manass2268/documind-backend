@@ -1,13 +1,11 @@
 import os
 from dotenv import load_dotenv
 
-# 🚀 FORCE OVERRIDE: Yeh ensure karega ki purani cached keys ignore hon aur nayi .env force-load ho
 load_dotenv(override=True)
 
 
 class APIKeyManager:
     def __init__(self):
-        # .env se keys read karo, empty spaces/blank keys aur quotes ("") ko filter kardo
         student_keys_raw = os.getenv("STUDENT_API_KEYS", "")
         self.student_keys = [
             k.strip().strip('"').strip("'")

@@ -2,7 +2,7 @@ import os
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-from email.mime.image import MIMEImage 
+from email.mime.image import MIMEImage
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -10,15 +10,14 @@ load_dotenv()
 SENDER_EMAIL = os.getenv("SENDER_EMAIL")
 SENDER_PASSWORD = os.getenv("SENDER_APP_PASSWORD")
 
-async def send_real_otp_email(receiver_email: str, otp_code: str):
+
+def send_real_otp_email(receiver_email: str, otp_code: str):
     try:
-        # Create the email content
-        message = MIMEMultipart("related") # 'related' is important for embedded images
+        message = MIMEMultipart("related")
         message["From"] = f"DocuMind Security <{SENDER_EMAIL}>"
         message["To"] = receiver_email
         message["Subject"] = "Your DocuMind Verification Code"
 
-        # HTML with CID for the logo
         html_body = f"""
         <!DOCTYPE html>
         <html>
@@ -32,7 +31,6 @@ async def send_real_otp_email(receiver_email: str, otp_code: str):
                 <!-- HEADER WITH EMBEDDED LOGO -->
                 <tr>
                     <td align="center" style="padding: 40px 0 20px 0; background-color: #ffffff;">
-                        <!-- 🚀 The 'cid' MUST exactly match the Content-ID string without the <> brackets -->
                         <img src="cid:Logo.png" alt="DocuMind Logo" width="60" style="display: block; margin-bottom: 10px;" />
                         <h1 style="color: #0056D2; margin: 0; font-size: 24px; font-weight: 800; letter-spacing: 0.5px;">DocuMind</h1>
                     </td>
@@ -75,36 +73,30 @@ async def send_real_otp_email(receiver_email: str, otp_code: str):
         </body>
         </html>
         """
-        
-        # Attach HTML part
-        msg_alternative = MIMEMultipart('alternative')
+
+        msg_alternative = MIMEMultipart("alternative")
         message.attach(msg_alternative)
         msg_alternative.attach(MIMEText(html_body, "html"))
 
-        # 🚀 ATTACH LOCAL IMAGE AS CID (FIXED) 🚀
+        # Attach Logo
         try:
-            
-            logo_path = os.path.join(os.path.dirname(__file__), "..", "static", "logo.png") 
-            
-            with open(logo_path, 'rb') as img_file:
+            logo_path = os.path.join(
+                os.path.dirname(__file__), "..", "static", "logo.png"
+            )
+            with open(logo_path, "rb") as img_file:
                 logo_img = MIMEImage(img_file.read())
-                
-               
-                logo_img.add_header('Content-ID', '<Logo.png>')
-                
-               
-                logo_img.add_header('Content-Disposition', 'inline', filename='logo.png')
-                
+                logo_img.add_header("Content-ID", "<Logo.png>")
+                logo_img.add_header(
+                    "Content-Disposition", "inline", filename="logo.png"
+                )
                 message.attach(logo_img)
         except Exception as img_err:
             print("Warning: Logo image not found or couldn't be attached.", img_err)
 
-        # Connect to Gmail Server
-        server = smtplib.SMTP("smtp.gmail.com", 587)
-        server.starttls() # Secure the connection
-        server.login(SENDER_EMAIL, SENDER_PASSWORD)
-        
         # Send Email
+        server = smtplib.SMTP("smtp.gmail.com", 587)
+        server.starttls()
+        server.login(SENDER_EMAIL, SENDER_PASSWORD)
         server.sendmail(SENDER_EMAIL, receiver_email, message.as_string())
         server.quit()
 

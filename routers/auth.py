@@ -7,14 +7,12 @@ from core.database import get_db
 from core import models
 from services.email_service import send_real_otp_email
 
-# Router Setup (Tags help in API Docs)
 router = APIRouter(tags=["Authentication"])
 
-# Temporary OTP Storage
+# Global dictionary ko yahan define kar rahe hain
 generated_otps = {}
 
 
-# Pydantic Models for Auth
 class AuthSyncRequest(BaseModel):
     firebase_uid: str
     email: str
@@ -31,11 +29,10 @@ class VerifyRequest(BaseModel):
     otp: str
 
 
-# Endpoints
-@router.post("/api/auth/sync")
+@router.post("/sync")
 def sync_user_with_postgres(req: AuthSyncRequest, db: Session = Depends(get_db)):
     user = db.query(models.User).filter(models.User.email == req.email).first()
-
+    # (Baaki sync logic same rahega...)
     if not user:
         new_user = models.User(
             firebase_uid=req.firebase_uid,
@@ -69,17 +66,23 @@ def sync_user_with_postgres(req: AuthSyncRequest, db: Session = Depends(get_db))
     }
 
 
-@router.post("/api/send-otp")
+@router.post("/send-otp")
 async def send_otp_endpoint(req: EmailRequest, background_tasks: BackgroundTasks):
     otp_code = str(random.randint(100000, 999999))
     generated_otps[req.email] = otp_code
     print(f"OTP generated for {req.email}: {otp_code}")
+    # Print lagaya hai taaki tumhe dikhe ki memory me save hua ya nahi
+    print(f"Current Memory State (After Send): {generated_otps}")
+
     background_tasks.add_task(send_real_otp_email, req.email, otp_code)
     return {"status": "success", "message": "OTP sent successfully in the background!"}
 
 
-@router.post("/api/verify-otp")
+@router.post("/verify-otp")
 async def verify_otp_endpoint(req: VerifyRequest):
+    # Print lagaya hai taaki verify karte time pata chale memory me kya hai
+    print(f"Current Memory State (During Verify): {generated_otps}")
+
     if req.email not in generated_otps:
         raise HTTPException(
             status_code=400,

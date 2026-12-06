@@ -33,13 +33,16 @@ app = FastAPI(
     description="Backend API for DocuMind - An AI-powered educational document learning platform.",
 )
 
-# 🚀 6. CORS SETUP (Security First)
-# TODO: Jab Frontend live ho jaye (eg. Vercel par), toh "*" ko hata kar apna live URL daal dena.
+# 🚀 6. CORS SETUP
 origins = [
-    "https://documind-frontend.vercel.app",  # Tumhara live frontend
-    "http://localhost:5173",  # Local testing ke liye (Vite default)
-    "http://localhost:3000",  # Local testing ke liye (React default)
+    "https://documinds-ai.vercel.app",  # live Vercel frontend
+    "https://documind-frontend.vercel.app",  # Backup/alias domain
+    "http://localhost:5173",  # Local testing (Vite)
+    "http://127.0.0.1:5173",
+    "http://localhost:3000",  # Local testing (React)
+    "http://127.0.0.1:3000",
 ]
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
@@ -49,7 +52,7 @@ app.add_middleware(
 )
 
 
-# 🚀 7. GLOBAL EXCEPTION HANDLER (Frontend ko white screen se bachane ke liye)
+# 🚀 7. GLOBAL EXCEPTION HANDLER
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     logger.error(f"Unhandled Exception: {exc}")
@@ -87,5 +90,4 @@ async def health_check():
 # ==========================================
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
-    # Render.com hamesha apna port dynamically deta hai "PORT" env variable ke through
     uvicorn.run("main:app", host="0.0.0.0", port=port, reload=False)
