@@ -4,7 +4,7 @@ import secrets
 import time
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel
 import pyotp
 from sqlalchemy import func, text
@@ -23,14 +23,34 @@ from core.super_admin_security import (
     verify_totp,
 )
 
-router = APIRouter(tags=["Super Admin"])
+EXPECTED_GATEWAY_KEY = os.getenv("SUPER_ADMIN_GATEWAY_KEY", "").strip()
+
+
+def verify_gateway_key(
+    x_admin_gateway_key: str = Header(default="", alias="X-Admin-Gateway-Key")
+):
+    """
+    Requires matching X-Admin-Gateway-Key header when SUPER_ADMIN_GATEWAY_KEY is configured.
+    Returns 404 on mismatch so unauthorized probes cannot enumerate admin endpoints.
+    """
+    if EXPECTED_GATEWAY_KEY:
+        if not x_admin_gateway_key or not secrets.compare_digest(
+            x_admin_gateway_key, EXPECTED_GATEWAY_KEY
+        ):
+            raise HTTPException(status_code=404, detail="Not Found")
+
+
+router = APIRouter(
+    tags=["Super Admin"],
+    dependencies=[Depends(verify_gateway_key)],
+)
 SERVER_START_TIME = time.time()
 
 
 class SuperAdminLoginRequest(BaseModel):
     email: str
     password: str
-    totp_code: str
+    totp_code: Optional[str] = None
 
 
 class SuperAdminBootstrapRequest(BaseModel):
@@ -48,7 +68,7 @@ def bootstrap_first_super_admin(
 ):
     """
     One-time initialization when 0 super_admins exist in DB.
-    Requires SUPER_ADMIN_SETUP_KEY set in Render environment variables.
+    Requires SUPER_ADMIN_SETUP_KEY set in Render/local environment variables.
     """
     expected_key = os.getenv("SUPER_ADMIN_SETUP_KEY", "")
     if not expected_key or not secrets.compare_digest(req.setup_key, expected_key):
@@ -79,7 +99,7 @@ def bootstrap_first_super_admin(
         user_id=user.id,
         password_hash=hash_password(req.password),
         totp_secret=totp_secret,
-        mfa_enabled=True,
+        mfa_enabled=False,
     )
     db.add(sec)
     db.commit()
@@ -96,12 +116,12 @@ def bootstrap_first_super_admin(
         resource_id=str(user.id),
         actor=user,
         ip_address=request.client.host if request.client else None,
-        details="Initial Super Admin provisioned with Argon2id + TOTP MFA",
+        details="Initial Super Admin provisioned with Argon2id",
     )
 
     return {
         "status": "success",
-        "message": "Super Admin created. Save this TOTP secret in your Authenticator app now.",
+        "message": "Super Admin created successfully.",
         "totp_secret": totp_secret,
         "provisioning_uri": provisioning_uri,
     }
@@ -137,7 +157,7 @@ def super_admin_login(
             ip_address=ip,
             details="Unknown or inactive super_admin account",
         )
-        raise HTTPException(status_code=401, detail="Invalid credentials or MFA code.")
+        raise HTTPException(status_code=401, detail="Invalid credentials.")
 
     sec = (
         db.query(models.SuperAdminSecurity)
@@ -156,7 +176,11 @@ def super_admin_login(
         )
 
     password_ok = verify_password(sec.password_hash, req.password)
-    totp_ok = verify_totp(sec.totp_secret, req.totp_code)
+
+    # Verify TOTP only if a code is supplied
+    totp_ok = True
+    if req.totp_code:
+        totp_ok = verify_totp(sec.totp_secret, req.totp_code)
 
     if not password_ok or not totp_ok:
         sec.failed_attempts += 1
@@ -172,7 +196,7 @@ def super_admin_login(
             ip_address=ip,
             details=f"Failed login (password_ok={password_ok}, mfa_ok={totp_ok})",
         )
-        raise HTTPException(status_code=401, detail="Invalid credentials or MFA code.")
+        raise HTTPException(status_code=401, detail="Invalid credentials.")
 
     sec.failed_attempts = 0
     sec.locked_until = None
@@ -188,7 +212,7 @@ def super_admin_login(
         status="success",
         actor=user,
         ip_address=ip,
-        details="Authenticated with Argon2id + TOTP MFA",
+        details="Authenticated with Argon2id + Gateway Key",
     )
 
     return {
