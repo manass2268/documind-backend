@@ -1,0 +1,403 @@
+from datetime import datetime, timedelta, timezone
+import os
+import secrets
+import time
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel
+import pyotp
+from sqlalchemy import func, text
+from sqlalchemy.orm import Session
+
+from core.database import get_db
+from core import models
+from core.super_admin_security import (
+    SESSION_COOKIE_NAME,
+    check_rate_limit,
+    create_super_admin_session,
+    hash_password,
+    record_audit_log,
+    require_super_admin,
+    verify_password,
+    verify_totp,
+)
+
+router = APIRouter(tags=["Super Admin"])
+SERVER_START_TIME = time.time()
+
+
+class SuperAdminLoginRequest(BaseModel):
+    email: str
+    password: str
+    totp_code: str
+
+
+class SuperAdminBootstrapRequest(BaseModel):
+    setup_key: str
+    name: str
+    email: str
+    password: str
+
+
+@router.post("/auth/bootstrap")
+def bootstrap_first_super_admin(
+    req: SuperAdminBootstrapRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """
+    One-time initialization when 0 super_admins exist in DB.
+    Requires SUPER_ADMIN_SETUP_KEY set in Render environment variables.
+    """
+    expected_key = os.getenv("SUPER_ADMIN_SETUP_KEY", "")
+    if not expected_key or not secrets.compare_digest(req.setup_key, expected_key):
+        raise HTTPException(status_code=403, detail="Invalid setup key.")
+
+    existing = db.query(models.User).filter(models.User.role == "super_admin").first()
+    if existing:
+        raise HTTPException(status_code=409, detail="Super Admin already initialized.")
+
+    if len(req.password) < 12:
+        raise HTTPException(
+            status_code=400, detail="Password must be at least 12 characters."
+        )
+
+    normalized_email = req.email.strip().lower()
+    user = models.User(
+        email=normalized_email,
+        name=req.name.strip(),
+        role="super_admin",
+        college_id=None,
+        is_active=True,
+    )
+    db.add(user)
+    db.flush()
+
+    totp_secret = pyotp.random_base32()
+    sec = models.SuperAdminSecurity(
+        user_id=user.id,
+        password_hash=hash_password(req.password),
+        totp_secret=totp_secret,
+        mfa_enabled=True,
+    )
+    db.add(sec)
+    db.commit()
+
+    provisioning_uri = pyotp.TOTP(totp_secret).provisioning_uri(
+        name=normalized_email,
+        issuer_name="DocuMind Super Admin",
+    )
+
+    record_audit_log(
+        db,
+        action="SUPER_ADMIN_BOOTSTRAP",
+        resource_type="user",
+        resource_id=str(user.id),
+        actor=user,
+        ip_address=request.client.host if request.client else None,
+        details="Initial Super Admin provisioned with Argon2id + TOTP MFA",
+    )
+
+    return {
+        "status": "success",
+        "message": "Super Admin created. Save this TOTP secret in your Authenticator app now.",
+        "totp_secret": totp_secret,
+        "provisioning_uri": provisioning_uri,
+    }
+
+
+@router.post("/auth/login")
+def super_admin_login(
+    req: SuperAdminLoginRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    ip = request.client.host if request.client else "unknown"
+    check_rate_limit(f"sa_login:{ip}", max_requests=6, window_seconds=60)
+
+    normalized_email = req.email.strip().lower()
+    user = (
+        db.query(models.User)
+        .filter(
+            models.User.email == normalized_email,
+            models.User.role == "super_admin",
+        )
+        .first()
+    )
+
+    if not user or not user.is_active:
+        record_audit_log(
+            db,
+            action="SUPER_ADMIN_LOGIN_FAILED",
+            resource_type="auth",
+            status="failed",
+            actor_email=normalized_email,
+            ip_address=ip,
+            details="Unknown or inactive super_admin account",
+        )
+        raise HTTPException(status_code=401, detail="Invalid credentials or MFA code.")
+
+    sec = (
+        db.query(models.SuperAdminSecurity)
+        .filter(models.SuperAdminSecurity.user_id == user.id)
+        .first()
+    )
+    if not sec:
+        raise HTTPException(
+            status_code=403, detail="Super Admin security profile not configured."
+        )
+
+    now = datetime.now(timezone.utc)
+    if sec.locked_until and sec.locked_until > now:
+        raise HTTPException(
+            status_code=423, detail="Account temporarily locked due to failed logins."
+        )
+
+    password_ok = verify_password(sec.password_hash, req.password)
+    totp_ok = verify_totp(sec.totp_secret, req.totp_code)
+
+    if not password_ok or not totp_ok:
+        sec.failed_attempts += 1
+        if sec.failed_attempts >= 5:
+            sec.locked_until = now + timedelta(minutes=15)
+        db.commit()
+        record_audit_log(
+            db,
+            action="SUPER_ADMIN_LOGIN_FAILED",
+            resource_type="auth",
+            status="failed",
+            actor=user,
+            ip_address=ip,
+            details=f"Failed login (password_ok={password_ok}, mfa_ok={totp_ok})",
+        )
+        raise HTTPException(status_code=401, detail="Invalid credentials or MFA code.")
+
+    sec.failed_attempts = 0
+    sec.locked_until = None
+    sec.last_login_at = now
+    sec.last_login_ip = ip
+    db.commit()
+
+    csrf_token = create_super_admin_session(db, response, request, user)
+    record_audit_log(
+        db,
+        action="SUPER_ADMIN_LOGIN_SUCCESS",
+        resource_type="auth",
+        status="success",
+        actor=user,
+        ip_address=ip,
+        details="Authenticated with Argon2id + TOTP MFA",
+    )
+
+    return {
+        "status": "success",
+        "csrf_token": csrf_token,
+        "user": {
+            "id": user.id,
+            "name": user.name,
+            "email": user.email,
+            "role": user.role,
+        },
+    }
+
+
+@router.get("/auth/me")
+def super_admin_me(
+    request: Request,
+    current_user: models.User = Depends(require_super_admin),
+):
+    session_row = request.state.sa_session
+    return {
+        "status": "success",
+        "csrf_token": session_row.csrf_token,
+        "user": {
+            "id": current_user.id,
+            "name": current_user.name,
+            "email": current_user.email,
+            "role": current_user.role,
+        },
+    }
+
+
+@router.post("/auth/logout")
+def super_admin_logout(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_super_admin),
+):
+    session_row = request.state.sa_session
+    session_row.revoked_at = datetime.now(timezone.utc)
+    db.commit()
+
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    record_audit_log(
+        db,
+        action="SUPER_ADMIN_LOGOUT",
+        resource_type="auth",
+        actor=current_user,
+        ip_address=request.client.host if request.client else None,
+    )
+    return {"status": "success"}
+
+
+@router.get("/overview")
+def get_command_center_overview(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_super_admin),
+):
+    """
+    Phase 1 Command Center telemetry backed strictly by live database queries.
+    """
+    db_start = time.perf_counter()
+    db_healthy = True
+    db_size_bytes: Optional[int] = None
+    try:
+        db.execute(text("SELECT 1"))
+        size_res = db.execute(
+            text("SELECT pg_database_size(current_database())")
+        ).scalar()
+        db_size_bytes = int(size_res) if size_res is not None else None
+    except Exception:
+        db_healthy = False
+    db_latency_ms = round((time.perf_counter() - db_start) * 1000, 2)
+
+    now = datetime.now(timezone.utc)
+    seven_days_ago = now - timedelta(days=7)
+
+    total_users = db.query(func.count(models.User.id)).scalar() or 0
+    active_users = (
+        db.query(func.count(models.User.id))
+        .filter(models.User.is_active == True)
+        .scalar()
+        or 0
+    )
+    new_users_7d = (
+        db.query(func.count(models.User.id))
+        .filter(models.User.created_at >= seven_days_ago)
+        .scalar()
+        or 0
+    )
+
+    role_rows = (
+        db.query(models.User.role, func.count(models.User.id))
+        .group_by(models.User.role)
+        .all()
+    )
+    role_breakdown = {role: count for role, count in role_rows}
+
+    total_colleges = db.query(func.count(models.College.college_id)).scalar() or 0
+    active_colleges = (
+        db.query(func.count(models.College.college_id))
+        .filter(models.College.is_active == True)
+        .scalar()
+        or 0
+    )
+    total_students = db.query(func.count(models.Student.student_id)).scalar() or 0
+    total_trainers = db.query(func.count(models.Trainer.user_id)).scalar() or 0
+    total_courses = db.query(func.count(models.Course.course_id)).scalar() or 0
+    total_subjects = db.query(func.count(models.Subject.subject_id)).scalar() or 0
+
+    active_sa_sessions = (
+        db.query(func.count(models.SuperAdminSession.id))
+        .filter(
+            models.SuperAdminSession.revoked_at.is_(None),
+            models.SuperAdminSession.expires_at > now,
+        )
+        .scalar()
+        or 0
+    )
+
+    security_alerts_24h = (
+        db.query(func.count(models.AuditLog.id))
+        .filter(
+            models.AuditLog.status.in_(["failed", "denied"]),
+            models.AuditLog.created_at >= now - timedelta(hours=24),
+        )
+        .scalar()
+        or 0
+    )
+
+    recent_users = (
+        db.query(models.User).order_by(models.User.created_at.desc()).limit(8).all()
+    )
+
+    recent_events = (
+        db.query(models.AuditLog)
+        .order_by(models.AuditLog.created_at.desc())
+        .limit(10)
+        .all()
+    )
+
+    colleges = (
+        db.query(models.College)
+        .order_by(models.College.created_at.desc())
+        .limit(10)
+        .all()
+    )
+
+    uptime_seconds = int(time.time() - SERVER_START_TIME)
+
+    return {
+        "status": "success",
+        "timestamp": now.isoformat(),
+        "kpis": {
+            "total_users": total_users,
+            "active_users": active_users,
+            "new_users_7d": new_users_7d,
+            "active_admin_sessions": active_sa_sessions,
+            "total_colleges": total_colleges,
+            "active_colleges": active_colleges,
+            "total_students": total_students,
+            "total_trainers": total_trainers,
+            "total_courses": total_courses,
+            "total_subjects": total_subjects,
+            "security_alerts_24h": security_alerts_24h,
+            "db_size_bytes": db_size_bytes,
+        },
+        "role_breakdown": role_breakdown,
+        "health": {
+            "api_status": "healthy",
+            "uptime_seconds": uptime_seconds,
+            "database_status": "connected" if db_healthy else "degraded",
+            "database_latency_ms": db_latency_ms,
+            "ai_engine_status": "modular_rag_ready",
+        },
+        "recent_registrations": [
+            {
+                "id": u.id,
+                "name": u.name,
+                "email": u.email,
+                "role": u.role,
+                "college_id": u.college_id,
+                "is_active": u.is_active,
+                "created_at": u.created_at.isoformat() if u.created_at else None,
+            }
+            for u in recent_users
+        ],
+        "recent_events": [
+            {
+                "id": ev.id,
+                "action": ev.action,
+                "resource_type": ev.resource_type,
+                "status": ev.status,
+                "actor_email": ev.actor_email,
+                "ip_address": ev.ip_address,
+                "details": ev.details,
+                "created_at": ev.created_at.isoformat() if ev.created_at else None,
+            }
+            for ev in recent_events
+        ],
+        "colleges": [
+            {
+                "college_id": c.college_id,
+                "college_code": c.college_code,
+                "college_name": c.college_name,
+                "is_active": c.is_active,
+                "created_at": c.created_at.isoformat() if c.created_at else None,
+            }
+            for c in colleges
+        ],
+    }

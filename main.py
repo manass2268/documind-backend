@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from dotenv import load_dotenv
 import logging
+from routers import auth, ai, super_admin
 
 # 🚀 1. SETUP LOGGING (Production Debugging ke liye zaroori)
 logging.basicConfig(level=logging.INFO)
@@ -91,3 +92,7 @@ async def health_check():
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
     uvicorn.run("main:app", host="0.0.0.0", port=port, reload=False)
+
+app.include_router(auth.router, prefix="/api/auth")
+app.include_router(ai.router, prefix="/api/ai")
+app.include_router(super_admin.router, prefix="/api/super-admin")
