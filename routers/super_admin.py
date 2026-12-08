@@ -60,16 +60,21 @@ class SuperAdminBootstrapRequest(BaseModel):
     password: str
 
 
+class CreatePlatformUserRequest(BaseModel):
+    name: str
+    email: str
+    role: str = "admin"  # "admin" (College Admin) | "trainer" | "learner"
+    college_id: Optional[int] = None
+    college_name: Optional[str] = None
+    college_code: Optional[str] = None
+
+
 @router.post("/auth/bootstrap")
 def bootstrap_first_super_admin(
     req: SuperAdminBootstrapRequest,
     request: Request,
     db: Session = Depends(get_db),
 ):
-    """
-    One-time initialization when 0 super_admins exist in DB.
-    Requires SUPER_ADMIN_SETUP_KEY set in Render/local environment variables.
-    """
     expected_key = os.getenv("SUPER_ADMIN_SETUP_KEY", "")
     if not expected_key or not secrets.compare_digest(req.setup_key, expected_key):
         raise HTTPException(status_code=403, detail="Invalid setup key.")
@@ -177,7 +182,6 @@ def super_admin_login(
 
     password_ok = verify_password(sec.password_hash, req.password)
 
-    # Verify TOTP only if a code is supplied
     totp_ok = True
     if req.totp_code:
         totp_ok = verify_totp(sec.totp_secret, req.totp_code)
@@ -273,9 +277,6 @@ def get_command_center_overview(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_super_admin),
 ):
-    """
-    Phase 1 Command Center telemetry backed strictly by live database queries.
-    """
     db_start = time.perf_counter()
     db_healthy = True
     db_size_bytes: Optional[int] = None
@@ -425,6 +426,136 @@ def get_command_center_overview(
             }
             for c in colleges
         ],
+    }
+
+
+@router.get("/colleges")
+def list_colleges_for_admin(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_super_admin),
+):
+    colleges = (
+        db.query(models.College).order_by(models.College.college_name.asc()).all()
+    )
+    return {
+        "status": "success",
+        "colleges": [
+            {
+                "college_id": c.college_id,
+                "college_code": c.college_code,
+                "college_name": c.college_name,
+                "is_active": c.is_active,
+            }
+            for c in colleges
+        ],
+    }
+
+
+@router.post("/users/create")
+def create_platform_user_or_admin(
+    req: CreatePlatformUserRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_super_admin),
+):
+    normalized_email = req.email.strip().lower()
+    clean_name = req.name.strip()
+    role = req.role.strip().lower()
+
+    if not clean_name or "@" not in normalized_email:
+        raise HTTPException(
+            status_code=400, detail="Valid name and email are required."
+        )
+
+    if role not in {"admin", "college_admin", "trainer", "learner"}:
+        raise HTTPException(status_code=400, detail="Invalid role specified.")
+
+    db_role = "admin" if role in {"admin", "college_admin"} else role
+
+    existing = (
+        db.query(models.User).filter(models.User.email == normalized_email).first()
+    )
+    if existing:
+        raise HTTPException(
+            status_code=409, detail="A user with this email already exists."
+        )
+
+    resolved_college_id = req.college_id
+
+    if resolved_college_id is None and req.college_name and req.college_name.strip():
+        code = (
+            req.college_code.strip().upper()
+            if req.college_code and req.college_code.strip()
+            else "".join(ch for ch in req.college_name.upper() if ch.isalnum())[:8]
+        )
+        existing_clg = (
+            db.query(models.College).filter(models.College.college_code == code).first()
+        )
+        if existing_clg:
+            resolved_college_id = existing_clg.college_id
+        else:
+            new_clg = models.College(
+                college_name=req.college_name.strip(),
+                college_code=code,
+                is_active=True,
+            )
+            db.add(new_clg)
+            db.flush()
+            resolved_college_id = new_clg.college_id
+
+    if db_role == "admin" and resolved_college_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="College Admin must be assigned to an existing or new College.",
+        )
+
+    user = models.User(
+        email=normalized_email,
+        name=clean_name,
+        role=db_role,
+        college_id=resolved_college_id,
+        is_active=True,
+    )
+    db.add(user)
+    db.flush()
+
+    if db_role == "admin":
+        admin_link = models.CollegeAdmin(
+            admin_user_id=user.id,
+            college_id=resolved_college_id,
+            is_active=True,
+        )
+        db.add(admin_link)
+    elif db_role == "trainer":
+        trainer_row = models.Trainer(
+            user_id=user.id,
+            college_id=resolved_college_id,
+        )
+        db.add(trainer_row)
+
+    db.commit()
+
+    record_audit_log(
+        db,
+        action="PLATFORM_USER_CREATED",
+        resource_type="user",
+        resource_id=str(user.id),
+        actor=current_user,
+        ip_address=request.client.host if request.client else None,
+        details=f"Created {db_role} ({normalized_email}) for college_id={resolved_college_id}",
+    )
+
+    return {
+        "status": "success",
+        "message": f"{db_role.upper()} created successfully.",
+        "user": {
+            "id": user.id,
+            "name": user.name,
+            "email": user.email,
+            "role": user.role,
+            "college_id": user.college_id,
+            "is_active": user.is_active,
+        },
     }
 
 
@@ -594,7 +725,6 @@ def toggle_user_active_status(
     new_state = not bool(target.is_active)
     target.is_active = new_state
 
-    # Sync Student / Trainer profile is_active if column exists
     student_row = (
         db.query(models.Student).filter(models.Student.user_id == target.id).first()
     )
@@ -607,7 +737,6 @@ def toggle_user_active_status(
     if trainer_row and hasattr(trainer_row, "is_active"):
         trainer_row.is_active = new_state
 
-    # Immediately revoke active sessions when suspending
     if not new_state and hasattr(models, "SuperAdminSession"):
         db.query(models.SuperAdminSession).filter(
             models.SuperAdminSession.user_id == target.id,
