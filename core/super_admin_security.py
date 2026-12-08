@@ -21,7 +21,7 @@ SESSION_COOKIE_NAME = "dm_sa_session"
 CSRF_HEADER_NAME = "X-CSRF-Token"
 SESSION_TTL_HOURS = int(os.getenv("SUPER_ADMIN_SESSION_HOURS", "8"))
 
-# In-memory rate limiter (upgradeable to Redis when REDIS_URL is configured)
+
 _rate_buckets: dict[str, deque] = defaultdict(deque)
 
 
@@ -97,7 +97,7 @@ def create_super_admin_session(
     response: Response,
     request: Request,
     user: models.User,
-) -> str:
+) -> tuple[str, str]:
     raw_token = secrets.token_urlsafe(48)
     csrf_token = secrets.token_urlsafe(32)
     expires_at = datetime.now(timezone.utc) + timedelta(hours=SESSION_TTL_HOURS)
@@ -127,7 +127,7 @@ def create_super_admin_session(
         max_age=SESSION_TTL_HOURS * 3600,
         path="/",
     )
-    return csrf_token
+    return raw_token, csrf_token
 
 
 def require_super_admin(
@@ -138,6 +138,11 @@ def require_super_admin(
     check_rate_limit(f"sa_api:{ip}", max_requests=120, window_seconds=60)
 
     raw_token = request.cookies.get(SESSION_COOKIE_NAME)
+    if not raw_token:
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            raw_token = auth_header[7:].strip()
+
     if not raw_token:
         raise HTTPException(
             status_code=401, detail="Super Admin authentication required."
