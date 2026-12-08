@@ -426,3 +426,102 @@ def get_command_center_overview(
             for c in colleges
         ],
     }
+
+
+@router.get("/users")
+def list_platform_users(
+    search: str = "",
+    role: str = "",
+    limit: int = 50,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_super_admin),
+):
+    query = db.query(models.User)
+    if search.strip():
+        term = f"%{search.strip()}%"
+        query = query.filter(
+            (models.User.name.ilike(term)) | (models.User.email.ilike(term))
+        )
+    if role.strip() and role != "ALL":
+        query = query.filter(models.User.role == role.strip())
+
+    users = query.order_by(models.User.created_at.desc()).limit(min(limit, 100)).all()
+    return {
+        "status": "success",
+        "count": len(users),
+        "users": [
+            {
+                "id": u.id,
+                "name": u.name,
+                "email": u.email,
+                "role": u.role,
+                "college_id": u.college_id,
+                "is_active": u.is_active,
+                "created_at": u.created_at.isoformat() if u.created_at else None,
+            }
+            for u in users
+        ],
+    }
+
+
+@router.patch("/users/{user_id}/toggle-active")
+def toggle_user_active_status(
+    user_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_super_admin),
+):
+    if user_id == current_user.id:
+        raise HTTPException(
+            status_code=400, detail="Cannot deactivate your own Super Admin account."
+        )
+
+    target = db.query(models.User).filter(models.User.id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    target.is_active = not bool(target.is_active)
+    db.commit()
+
+    record_audit_log(
+        db,
+        action="USER_STATUS_TOGGLED",
+        resource_type="user",
+        resource_id=str(target.id),
+        actor=current_user,
+        ip_address=request.client.host if request.client else None,
+        details=f"Set is_active={target.is_active} for {target.email}",
+    )
+    return {"status": "success", "id": target.id, "is_active": target.is_active}
+
+
+@router.get("/audit-logs")
+def list_audit_logs(
+    limit: int = 50,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_super_admin),
+):
+    logs = (
+        db.query(models.AuditLog)
+        .order_by(models.AuditLog.created_at.desc())
+        .limit(min(limit, 100))
+        .all()
+    )
+    return {
+        "status": "success",
+        "logs": [
+            {
+                "id": ev.id,
+                "action": ev.action,
+                "resource_type": ev.resource_type,
+                "resource_id": ev.resource_id,
+                "status": ev.status,
+                "actor_email": ev.actor_email,
+                "actor_role": ev.actor_role,
+                "ip_address": ev.ip_address,
+                "details": ev.details,
+                "created_at": ev.created_at.isoformat() if ev.created_at else None,
+            }
+            for ev in logs
+        ],
+    }
