@@ -7,7 +7,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel
 import pyotp
-from sqlalchemy import func, text
+from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
 
 from core.database import get_db
@@ -436,31 +436,142 @@ def list_platform_users(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_super_admin),
 ):
-    query = db.query(models.User)
+    has_student_user_id = getattr(models.Student, "user_id", None) is not None
+    has_student_college_id = getattr(models.Student, "college_id", None) is not None
+    has_student_course_id = getattr(models.Student, "course_id", None) is not None
+
+    if has_student_course_id:
+        query = db.query(models.User, models.Student, models.College, models.Course)
+    else:
+        query = db.query(models.User, models.Student, models.College)
+
+    if has_student_user_id:
+        query = query.outerjoin(
+            models.Student, models.Student.user_id == models.User.id
+        )
+    else:
+        query = query.outerjoin(
+            models.Student, models.Student.email == models.User.email
+        )
+
+    college_join_expr = (
+        func.coalesce(models.Student.college_id, models.User.college_id)
+        if has_student_college_id
+        else models.User.college_id
+    )
+    query = query.outerjoin(
+        models.College, models.College.college_id == college_join_expr
+    )
+
+    if has_student_course_id:
+        query = query.outerjoin(
+            models.Course, models.Course.course_id == models.Student.course_id
+        )
+
     if search.strip():
         term = f"%{search.strip()}%"
-        query = query.filter(
-            (models.User.name.ilike(term)) | (models.User.email.ilike(term))
-        )
+        filters = [
+            models.User.name.ilike(term),
+            models.User.email.ilike(term),
+            models.College.college_name.ilike(term),
+        ]
+        if has_student_course_id:
+            filters.append(models.Course.course_name.ilike(term))
+        for attr_name in (
+            "full_name",
+            "student_name",
+            "name",
+            "course",
+            "course_name",
+            "program",
+            "branch",
+            "batch",
+        ):
+            col_attr = getattr(models.Student, attr_name, None)
+            if col_attr is not None:
+                filters.append(col_attr.ilike(term))
+        query = query.filter(or_(*filters))
+
     if role.strip() and role != "ALL":
         query = query.filter(models.User.role == role.strip())
 
-    users = query.order_by(models.User.created_at.desc()).limit(min(limit, 100)).all()
-    return {
-        "status": "success",
-        "count": len(users),
-        "users": [
+    rows = query.order_by(models.User.created_at.desc()).limit(min(limit, 100)).all()
+
+    results = []
+    for row in rows:
+        if has_student_course_id:
+            u, st, clg, crs = row
+        else:
+            u, st, clg = row
+            crs = None
+
+        student_name = None
+        if st:
+            for attr_name in ("full_name", "student_name", "name"):
+                val = getattr(st, attr_name, None)
+                if val and str(val).strip():
+                    student_name = str(val).strip()
+                    break
+
+        display_name = student_name if student_name else u.name
+
+        college_name = (
+            getattr(clg, "college_name", None) or getattr(clg, "college_code", None)
+            if clg
+            else None
+        )
+
+        course_name = None
+        if crs:
+            course_name = getattr(crs, "course_name", None) or getattr(
+                crs, "course_code", None
+            )
+        if not course_name and st:
+            for attr_name in (
+                "course_name",
+                "course",
+                "program",
+                "branch",
+                "department",
+            ):
+                val = getattr(st, attr_name, None)
+                if val and str(val).strip():
+                    course_name = str(val).strip()
+                    break
+
+        batch_label = None
+        if st:
+            for attr_name in (
+                "batch",
+                "batch_year",
+                "academic_year",
+                "semester",
+                "year",
+            ):
+                val = getattr(st, attr_name, None)
+                if val is not None and str(val).strip():
+                    batch_label = str(val).strip()
+                    break
+
+        results.append(
             {
                 "id": u.id,
-                "name": u.name,
+                "name": display_name,
                 "email": u.email,
                 "role": u.role,
                 "college_id": u.college_id,
+                "college_name": college_name,
+                "course_name": course_name,
+                "batch": batch_label,
                 "is_active": u.is_active,
                 "created_at": u.created_at.isoformat() if u.created_at else None,
             }
-            for u in users
-        ],
+        )
+
+    return {
+        "status": "success",
+        "count": len(results),
+        "users": results,
     }
 
 
@@ -480,19 +591,41 @@ def toggle_user_active_status(
     if not target:
         raise HTTPException(status_code=404, detail="User not found.")
 
-    target.is_active = not bool(target.is_active)
+    new_state = not bool(target.is_active)
+    target.is_active = new_state
+
+    # Sync Student / Trainer profile is_active if column exists
+    student_row = (
+        db.query(models.Student).filter(models.Student.user_id == target.id).first()
+    )
+    if student_row and hasattr(student_row, "is_active"):
+        student_row.is_active = new_state
+
+    trainer_row = (
+        db.query(models.Trainer).filter(models.Trainer.user_id == target.id).first()
+    )
+    if trainer_row and hasattr(trainer_row, "is_active"):
+        trainer_row.is_active = new_state
+
+    # Immediately revoke active sessions when suspending
+    if not new_state and hasattr(models, "SuperAdminSession"):
+        db.query(models.SuperAdminSession).filter(
+            models.SuperAdminSession.user_id == target.id,
+            models.SuperAdminSession.revoked_at.is_(None),
+        ).update({"revoked_at": datetime.now(timezone.utc)})
+
     db.commit()
 
     record_audit_log(
         db,
-        action="USER_STATUS_TOGGLED",
+        action="USER_SUSPENDED" if not new_state else "USER_ACTIVATED",
         resource_type="user",
         resource_id=str(target.id),
         actor=current_user,
         ip_address=request.client.host if request.client else None,
-        details=f"Set is_active={target.is_active} for {target.email}",
+        details=f"Set is_active={new_state} for {target.email} ({target.role})",
     )
-    return {"status": "success", "id": target.id, "is_active": target.is_active}
+    return {"status": "success", "id": target.id, "is_active": new_state}
 
 
 @router.get("/audit-logs")

@@ -13,7 +13,6 @@ from services.email_service import send_real_otp_email
 
 router = APIRouter(tags=["Authentication"])
 
-
 generated_otps: dict[str, dict] = {}
 OTP_EXPIRY_MINUTES = 10
 
@@ -80,7 +79,6 @@ def sync_user_with_postgres(req: AuthSyncRequest, db: Session = Depends(get_db))
     user = db.query(models.User).filter(models.User.email == normalized_email).first()
 
     if not user:
-
         safe_role = req.role if req.role in {"learner", "trainer"} else "learner"
         resolved_college_id = _resolve_college_id(db, req.college_id, req.college_code)
 
@@ -90,11 +88,19 @@ def sync_user_with_postgres(req: AuthSyncRequest, db: Session = Depends(get_db))
             name=req.name.strip(),
             role=safe_role,
             college_id=resolved_college_id,
+            is_active=True,
         )
         db.add(user)
         db.commit()
         db.refresh(user)
     else:
+        # Block suspended accounts immediately before updating or returning session data
+        if not user.is_active:
+            raise HTTPException(
+                status_code=403,
+                detail="ACCOUNT_SUSPENDED: Your account has been suspended by Super Admin. Please contact support.",
+            )
+
         updated = False
         if not user.firebase_uid and req.firebase_uid:
             user.firebase_uid = req.firebase_uid
@@ -113,7 +119,10 @@ def sync_user_with_postgres(req: AuthSyncRequest, db: Session = Depends(get_db))
             db.refresh(user)
 
     if not user.is_active:
-        raise HTTPException(status_code=403, detail="Account is deactivated.")
+        raise HTTPException(
+            status_code=403,
+            detail="ACCOUNT_SUSPENDED: Your account has been suspended by Super Admin. Please contact support.",
+        )
 
     if user.role == "admin":
         admin_link = (
@@ -146,8 +155,19 @@ def sync_user_with_postgres(req: AuthSyncRequest, db: Session = Depends(get_db))
 
 
 @router.post("/send-otp")
-async def send_otp_endpoint(req: EmailRequest):
+async def send_otp_endpoint(req: EmailRequest, db: Session = Depends(get_db)):
     normalized_email = req.email.strip().lower()
+
+    # Prevent suspended users from requesting login OTPs
+    existing_user = (
+        db.query(models.User).filter(models.User.email == normalized_email).first()
+    )
+    if existing_user and not existing_user.is_active:
+        raise HTTPException(
+            status_code=403,
+            detail="ACCOUNT_SUSPENDED: Your account has been suspended by Super Admin.",
+        )
+
     otp_code = f"{random.randint(100000, 999999)}"
     expires_at = datetime.now(timezone.utc) + timedelta(minutes=OTP_EXPIRY_MINUTES)
 
@@ -175,8 +195,18 @@ async def send_otp_endpoint(req: EmailRequest):
 
 
 @router.post("/verify-otp")
-async def verify_otp_endpoint(req: VerifyRequest):
+async def verify_otp_endpoint(req: VerifyRequest, db: Session = Depends(get_db)):
     normalized_email = req.email.strip().lower()
+
+    existing_user = (
+        db.query(models.User).filter(models.User.email == normalized_email).first()
+    )
+    if existing_user and not existing_user.is_active:
+        raise HTTPException(
+            status_code=403,
+            detail="ACCOUNT_SUSPENDED: Your account has been suspended by Super Admin.",
+        )
+
     record = generated_otps.get(normalized_email)
 
     if not record:
