@@ -204,7 +204,7 @@ def super_admin_login(
     sec.last_login_ip = ip
     db.commit()
 
-    csrf_token = create_super_admin_session(db, response, request, user)
+    raw_token, csrf_token = create_super_admin_session(db, response, request, user)
     record_audit_log(
         db,
         action="SUPER_ADMIN_LOGIN_SUCCESS",
@@ -217,6 +217,7 @@ def super_admin_login(
 
     return {
         "status": "success",
+        "session_token": raw_token,
         "csrf_token": csrf_token,
         "user": {
             "id": user.id,

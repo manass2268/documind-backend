@@ -20,7 +20,6 @@ ph = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=4)
 SESSION_COOKIE_NAME = "dm_sa_session"
 CSRF_HEADER_NAME = "X-CSRF-Token"
 SESSION_TTL_HOURS = int(os.getenv("SUPER_ADMIN_SESSION_HOURS", "8"))
-IS_PRODUCTION = os.getenv("ENVIRONMENT", "production").lower() == "production"
 
 # In-memory rate limiter (upgradeable to Redis when REDIS_URL is configured)
 _rate_buckets: dict[str, deque] = defaultdict(deque)
@@ -114,12 +113,17 @@ def create_super_admin_session(
     db.add(session_row)
     db.commit()
 
+    is_https = (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto") == "https"
+    )
+
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=raw_token,
         httponly=True,
-        secure=IS_PRODUCTION,
-        samesite="none" if IS_PRODUCTION else "lax",
+        secure=is_https,
+        samesite="none" if is_https else "lax",
         max_age=SESSION_TTL_HOURS * 3600,
         path="/",
     )
