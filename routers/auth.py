@@ -3,7 +3,7 @@ import inspect
 import random
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, EmailStr
 from sqlalchemy.orm import Session
 
@@ -33,6 +33,25 @@ class EmailRequest(BaseModel):
 class VerifyRequest(BaseModel):
     email: EmailStr
     otp: str
+
+
+class AdminStudentItem(BaseModel):
+    name: str
+    roll_number: str
+    email: str
+    course_name: str
+    batch: str
+    college_id: Optional[int] = None
+
+
+class AdminBulkStudentRequest(BaseModel):
+    admin_email: str
+    students: list[AdminStudentItem]
+
+
+class AdminStudentStatusRequest(BaseModel):
+    admin_email: str
+    is_active: bool
 
 
 def _resolve_college_id(
@@ -73,6 +92,41 @@ def _resolve_college_id(
     return None
 
 
+def _verify_college_admin(db: Session, admin_email: str) -> models.User:
+    clean_email = (admin_email or "").strip().lower()
+    if not clean_email:
+        raise HTTPException(status_code=400, detail="admin_email is required.")
+
+    admin_user = db.query(models.User).filter(models.User.email == clean_email).first()
+    if (
+        not admin_user
+        or admin_user.role not in {"admin", "super_admin"}
+        or not admin_user.is_active
+    ):
+        raise HTTPException(status_code=403, detail="Unauthorized college admin.")
+
+    if admin_user.role == "admin":
+        if not admin_user.college_id:
+            raise HTTPException(
+                status_code=403, detail="Admin is not mapped to any college."
+            )
+        admin_link = (
+            db.query(models.CollegeAdmin)
+            .filter(
+                models.CollegeAdmin.admin_user_id == admin_user.id,
+                models.CollegeAdmin.college_id == admin_user.college_id,
+                models.CollegeAdmin.is_active == True,
+            )
+            .first()
+        )
+        if not admin_link:
+            raise HTTPException(
+                status_code=403, detail="College admin mapping is inactive."
+            )
+
+    return admin_user
+
+
 @router.post("/sync")
 def sync_user_with_postgres(req: AuthSyncRequest, db: Session = Depends(get_db)):
     normalized_email = req.email.strip().lower()
@@ -94,7 +148,6 @@ def sync_user_with_postgres(req: AuthSyncRequest, db: Session = Depends(get_db))
         db.commit()
         db.refresh(user)
     else:
-        # Block suspended accounts immediately before updating or returning session data
         if not user.is_active:
             raise HTTPException(
                 status_code=403,
@@ -154,11 +207,180 @@ def sync_user_with_postgres(req: AuthSyncRequest, db: Session = Depends(get_db))
     }
 
 
+@router.get("/admin/students")
+def get_admin_students(
+    admin_email: str = Query(...),
+    db: Session = Depends(get_db),
+):
+    admin_user = _verify_college_admin(db, admin_email)
+    query = db.query(models.User).filter(models.User.role == "learner")
+    if admin_user.role == "admin":
+        query = query.filter(models.User.college_id == admin_user.college_id)
+
+    users = query.order_by(models.User.id.desc()).all()
+
+    student_profiles = {}
+    if hasattr(models, "Student"):
+        prof_query = db.query(models.Student)
+        if admin_user.role == "admin":
+            prof_query = prof_query.filter(
+                models.Student.college_id == admin_user.college_id
+            )
+        for sp in prof_query.all():
+            student_profiles[sp.user_id] = sp
+
+    students_out = []
+    for u in users:
+        sp = student_profiles.get(u.id)
+        students_out.append(
+            {
+                "id": u.id,
+                "name": u.name,
+                "email": u.email,
+                "roll_number": (
+                    getattr(sp, "roll_no", None)
+                    or getattr(sp, "roll_number", None)
+                    or getattr(u, "roll_no", None)
+                    or getattr(u, "roll_number", None)
+                ),
+                "course_name": (
+                    getattr(sp, "course_name", None) or getattr(u, "course_name", None)
+                ),
+                "batch": (getattr(sp, "batch", None) or getattr(u, "batch", None)),
+                "college_id": u.college_id,
+                "is_active": bool(u.is_active),
+            }
+        )
+
+    return {
+        "college_id": admin_user.college_id,
+        "total": len(students_out),
+        "students": students_out,
+    }
+
+
+@router.post("/admin/students/bulk-upload")
+def bulk_upload_admin_students(
+    payload: AdminBulkStudentRequest,
+    db: Session = Depends(get_db),
+):
+    admin_user = _verify_college_admin(db, payload.admin_email)
+    created, updated = 0, 0
+
+    for item in payload.students:
+        email = item.email.strip().lower()
+        clean_name = item.name.strip()
+        clean_roll = item.roll_number.strip()
+        clean_course = item.course_name.strip()
+        clean_batch = item.batch.strip()
+        target_college_id = admin_user.college_id or item.college_id
+
+        existing = db.query(models.User).filter(models.User.email == email).first()
+
+        if existing:
+            if existing.role in {"admin", "super_admin"}:
+                continue
+            existing.name = clean_name
+            existing.college_id = target_college_id
+            existing.is_active = True
+            if hasattr(existing, "roll_no"):
+                existing.roll_no = clean_roll
+            if hasattr(existing, "roll_number"):
+                existing.roll_number = clean_roll
+            if hasattr(existing, "course_name"):
+                existing.course_name = clean_course
+            if hasattr(existing, "batch"):
+                existing.batch = clean_batch
+            user_obj = existing
+            updated += 1
+        else:
+            user_obj = models.User(
+                name=clean_name,
+                email=email,
+                role="learner",
+                college_id=target_college_id,
+                is_active=True,
+            )
+            if hasattr(user_obj, "roll_no"):
+                user_obj.roll_no = clean_roll
+            if hasattr(user_obj, "roll_number"):
+                user_obj.roll_number = clean_roll
+            if hasattr(user_obj, "course_name"):
+                user_obj.course_name = clean_course
+            if hasattr(user_obj, "batch"):
+                user_obj.batch = clean_batch
+            db.add(user_obj)
+            db.flush()
+            created += 1
+
+        # Upsert into models.Student with exact column `roll_no`
+        if hasattr(models, "Student") and target_college_id:
+            sp = (
+                db.query(models.Student)
+                .filter(models.Student.user_id == user_obj.id)
+                .first()
+            )
+            if not sp:
+                sp = models.Student(
+                    user_id=user_obj.id,
+                    college_id=target_college_id,
+                    roll_no=clean_roll,
+                )
+                if hasattr(sp, "managed_by_admin_id"):
+                    sp.managed_by_admin_id = admin_user.id
+                db.add(sp)
+            else:
+                if hasattr(sp, "roll_no"):
+                    sp.roll_no = clean_roll
+            if hasattr(sp, "roll_number"):
+                sp.roll_number = clean_roll
+            if hasattr(sp, "course_name"):
+                sp.course_name = clean_course
+            if hasattr(sp, "batch"):
+                sp.batch = clean_batch
+
+    db.commit()
+    return {
+        "status": "success",
+        "created": created,
+        "updated": updated,
+        "college_id": admin_user.college_id,
+    }
+
+
+@router.patch("/admin/students/{user_id}/status")
+def toggle_admin_student_status(
+    user_id: int,
+    payload: AdminStudentStatusRequest,
+    db: Session = Depends(get_db),
+):
+    admin_user = _verify_college_admin(db, payload.admin_email)
+    student = (
+        db.query(models.User)
+        .filter(models.User.id == user_id, models.User.role == "learner")
+        .first()
+    )
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found.")
+
+    if admin_user.role == "admin" and student.college_id != admin_user.college_id:
+        raise HTTPException(
+            status_code=403, detail="Student belongs to another college."
+        )
+
+    student.is_active = payload.is_active
+    db.commit()
+    return {
+        "status": "success",
+        "id": student.id,
+        "is_active": bool(student.is_active),
+    }
+
+
 @router.post("/send-otp")
 async def send_otp_endpoint(req: EmailRequest, db: Session = Depends(get_db)):
     normalized_email = req.email.strip().lower()
 
-    # Prevent suspended users from requesting login OTPs
     existing_user = (
         db.query(models.User).filter(models.User.email == normalized_email).first()
     )

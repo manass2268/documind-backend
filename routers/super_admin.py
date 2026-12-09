@@ -69,6 +69,22 @@ class CreatePlatformUserRequest(BaseModel):
     college_code: Optional[str] = None
 
 
+class StudentEntryItem(BaseModel):
+    name: str
+    email: Optional[str] = None
+    roll_number: Optional[str] = None
+    course_name: Optional[str] = None
+    batch: Optional[str] = None
+    semester: Optional[str] = None
+    phone: Optional[str] = None
+    college_id: Optional[int] = None
+
+
+class BulkStudentUploadRequest(BaseModel):
+    college_id: Optional[int] = None
+    students: list[StudentEntryItem]
+
+
 @router.post("/auth/bootstrap")
 def bootstrap_first_super_admin(
     req: SuperAdminBootstrapRequest,
@@ -556,6 +572,190 @@ def create_platform_user_or_admin(
             "college_id": user.college_id,
             "is_active": user.is_active,
         },
+    }
+
+
+def _resolve_or_create_college_course(
+    db: Session,
+    college_id: Optional[int],
+    course_label: Optional[str],
+) -> Optional[int]:
+    if not college_id or not course_label or not course_label.strip():
+        return None
+    if not hasattr(models, "Course"):
+        return None
+
+    clean_course = course_label.strip()
+    existing_course = (
+        db.query(models.Course)
+        .filter(
+            models.Course.college_id == college_id,
+            func.lower(models.Course.course_name) == clean_course.lower(),
+        )
+        .first()
+    )
+    if existing_course:
+        return existing_course.course_id
+
+    course_kwargs = {
+        "college_id": college_id,
+        "course_name": clean_course,
+    }
+    if hasattr(models.Course, "course_code"):
+        code = "".join(ch for ch in clean_course.upper() if ch.isalnum())[:10] or "GEN"
+        course_kwargs["course_code"] = code
+    if hasattr(models.Course, "is_active"):
+        course_kwargs["is_active"] = True
+
+    new_course = models.Course(**course_kwargs)
+    db.add(new_course)
+    db.flush()
+    return new_course.course_id
+
+
+def _upsert_single_student_record(
+    db: Session,
+    item: StudentEntryItem,
+    default_college_id: Optional[int],
+) -> tuple[bool, str]:
+    clean_name = (item.name or "").strip()
+    roll_no = (item.roll_number or "").strip()
+    raw_email = (item.email or "").strip().lower()
+
+    if not clean_name:
+        return False, "Missing student name"
+
+    if not raw_email:
+        if not roll_no:
+            return (
+                False,
+                f"Skipped {clean_name}: neither email nor roll_number provided",
+            )
+        raw_email = f"{roll_no.lower()}@student.documind.com"
+
+    target_college_id = item.college_id or default_college_id
+    resolved_course_id = _resolve_or_create_college_course(
+        db, target_college_id, item.course_name
+    )
+
+    user = db.query(models.User).filter(models.User.email == raw_email).first()
+    if not user:
+        user = models.User(
+            email=raw_email,
+            name=clean_name,
+            role="learner",
+            college_id=target_college_id,
+            is_active=True,
+        )
+        db.add(user)
+        db.flush()
+    else:
+        user.name = clean_name
+        if target_college_id:
+            user.college_id = target_college_id
+
+    student_row = None
+    if getattr(models.Student, "user_id", None) is not None:
+        student_row = (
+            db.query(models.Student).filter(models.Student.user_id == user.id).first()
+        )
+    if (
+        not student_row
+        and roll_no
+        and getattr(models.Student, "roll_number", None) is not None
+    ):
+        student_row = (
+            db.query(models.Student)
+            .filter(models.Student.roll_number == roll_no)
+            .first()
+        )
+
+    if not student_row:
+        student_kwargs = {}
+        if hasattr(models.Student, "user_id"):
+            student_kwargs["user_id"] = user.id
+        if hasattr(models.Student, "college_id") and target_college_id:
+            student_kwargs["college_id"] = target_college_id
+        if hasattr(models.Student, "email"):
+            student_kwargs["email"] = raw_email
+        student_row = models.Student(**student_kwargs)
+        db.add(student_row)
+
+    for attr in ("full_name", "student_name", "name"):
+        if hasattr(student_row, attr):
+            setattr(student_row, attr, clean_name)
+
+    if roll_no:
+        for attr in ("roll_number", "enrollment_no", "student_code"):
+            if hasattr(student_row, attr):
+                setattr(student_row, attr, roll_no)
+
+    if resolved_course_id and hasattr(student_row, "course_id"):
+        student_row.course_id = resolved_course_id
+
+    if item.course_name:
+        for attr in ("course_name", "course", "program", "branch", "department"):
+            if hasattr(student_row, attr):
+                setattr(student_row, attr, item.course_name.strip())
+
+    if item.batch:
+        for attr in ("batch", "batch_year", "academic_year"):
+            if hasattr(student_row, attr):
+                setattr(student_row, attr, str(item.batch).strip())
+
+    if item.semester and hasattr(student_row, "semester"):
+        setattr(student_row, "semester", str(item.semester).strip())
+
+    if item.phone:
+        for attr in ("phone", "mobile"):
+            if hasattr(student_row, attr):
+                setattr(student_row, attr, str(item.phone).strip())
+
+    if target_college_id and hasattr(student_row, "college_id"):
+        student_row.college_id = target_college_id
+
+    return True, raw_email
+
+
+@router.post("/students/bulk-upload")
+def super_admin_bulk_upload_students(
+    req: BulkStudentUploadRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_super_admin),
+):
+    if not req.students:
+        raise HTTPException(status_code=400, detail="No student rows provided.")
+
+    created_count = 0
+    errors = []
+
+    for idx, item in enumerate(req.students, start=1):
+        try:
+            ok, info = _upsert_single_student_record(db, item, req.college_id)
+            if ok:
+                created_count += 1
+            else:
+                errors.append(f"Row {idx}: {info}")
+        except Exception as exc:
+            errors.append(f"Row {idx}: {str(exc)}")
+
+    db.commit()
+
+    record_audit_log(
+        db,
+        action="STUDENTS_BULK_IMPORTED",
+        resource_type="student",
+        actor=current_user,
+        ip_address=request.client.host if request.client else None,
+        details=f"Imported {created_count}/{len(req.students)} students (college_id={req.college_id})",
+    )
+
+    return {
+        "status": "success",
+        "imported_count": created_count,
+        "total_rows": len(req.students),
+        "errors": errors[:20],
     }
 
 
